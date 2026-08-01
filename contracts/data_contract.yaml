@@ -1,0 +1,166 @@
+# =====================================================================
+# PlaceMux — Partner / ATS-Facing Data Contract
+# Task 17: Public API, Webhooks & ATS Partner Integrations
+# Owner: Data Analytics  |  Consumers: Partner ATS teams, Backend, BizOps
+# Version: 1.0.0   Last reconciled: see reconciliation_log.csv
+# =====================================================================
+# CONTRACT RULE: no metric ships without (a) a raw event source,
+# (b) a decision it changes, and (c) a reconciliation source-of-truth.
+# =====================================================================
+
+contract_version: "1.0.0"
+owner: "PlaceMux Data Analytics"
+hand_off_to: "Backend (webhook/API team)"
+
+metrics:
+
+  - id: candidates_submitted
+    name: "Candidates Submitted"
+    definition: >
+      Count of distinct candidates whose profile was pushed from PlaceMux
+      to a partner ATS against a specific job requisition, and accepted
+      (HTTP 2xx) by the partner's intake endpoint.
+    raw_events:
+      - placemux.submission_created
+      - partner.webhook.submission_ack
+    grain: "1 row per (requisition_id, candidate_id, partner_id)"
+    decision_driven: >
+      Feeds partner billing tier checks and pipeline-health alerts
+      (a requisition with 0 submissions after 48h pages the account owner).
+    source_of_truth: "PlaceMux submission_created event (partner ack is the
+      verification signal, not the source)."
+    reconciliation_key: [requisition_id, candidate_id, partner_id]
+    tolerance:
+      type: "exact_match"
+      allowed_variance: 0
+    refresh_cadence: "near-real-time (event-driven)"
+    owner: "Data Analytics"
+
+  - id: placements_confirmed
+    name: "Placements Confirmed"
+    definition: >
+      Count of candidates whose status reached 'HIRED' / 'PLACED' in the
+      partner ATS AND was mirrored back to PlaceMux via the status webhook.
+    raw_events:
+      - partner.webhook.status_update (status=HIRED)
+      - placemux.placement_confirmed
+    grain: "1 row per (requisition_id, candidate_id, partner_id)"
+    decision_driven: >
+      Triggers invoicing (fee_amount is only billed once placement is
+      confirmed on BOTH sides) and closes the requisition funnel stage.
+    source_of_truth: "Partner ATS status webhook, cross-checked against
+      PlaceMux's own confirmation event. Disagreement blocks invoicing
+      until resolved."
+    reconciliation_key: [requisition_id, candidate_id, partner_id]
+    tolerance:
+      type: "exact_match"
+      allowed_variance: 0
+    refresh_cadence: "near-real-time (event-driven)"
+    owner: "Data Analytics"
+
+  - id: time_to_placement_days
+    name: "Time to Placement (days)"
+    definition: >
+      Calendar days between placemux.submission_created and the confirmed
+      placement timestamp, per candidate.
+    raw_events:
+      - placemux.submission_created
+      - placemux.placement_confirmed
+    grain: "1 row per (requisition_id, candidate_id)"
+    decision_driven: >
+      SLA metric shown to partners; a partner whose median exceeds the
+      contracted SLA (14 days) triggers a quarterly account review.
+    source_of_truth: "PlaceMux timestamps (partner does not independently
+      track submission time, so PlaceMux is authoritative)."
+    reconciliation_key: [requisition_id, candidate_id]
+    tolerance:
+      type: "band"
+      allowed_variance: "±1 day (timezone / clock-skew tolerance)"
+    refresh_cadence: "daily batch"
+    owner: "Data Analytics"
+
+  - id: status_sync_lag_hours
+    name: "Status Sync Lag (hours)"
+    definition: >
+      Hours between a status change occurring in the partner ATS
+      (per their webhook timestamp) and that same change being reflected
+      in PlaceMux's own record.
+    raw_events:
+      - partner.webhook.status_update
+      - placemux.status_synced
+    grain: "1 row per (requisition_id, candidate_id, status_transition)"
+    decision_driven: >
+      A lag > 24h on a HIRED transition is a data-quality incident:
+      pages on-call, because it directly delays invoicing and partner
+      trust in the "who's right" question.
+    source_of_truth: >
+      Neither side alone — this metric IS the reconciliation. The
+      partner webhook timestamp is the reference clock; PlaceMux's
+      ingestion timestamp is measured against it.
+    reconciliation_key: [requisition_id, candidate_id, status_transition]
+    tolerance:
+      type: "threshold"
+      allowed_variance: "<= 24 hours = OK, > 24h = incident"
+    refresh_cadence: "near-real-time (event-driven)"
+    owner: "Data Analytics"
+
+  - id: fee_amount_reconciled
+    name: "Placement Fee Amount (reconciled)"
+    definition: >
+      The billable fee for a confirmed placement, compared line-by-line
+      between PlaceMux's rate-card calculation and the partner's own
+      reported invoice amount (where partners self-report, e.g. via CSV
+      export or their finance API).
+    raw_events:
+      - placemux.fee_calculated
+      - partner.finance_export.line_item
+    grain: "1 row per (requisition_id, candidate_id)"
+    decision_driven: >
+      Any mismatch > 1% of fee value blocks auto-invoicing and routes
+      to manual finance review before money moves.
+    source_of_truth: >
+      PlaceMux's rate-card calculation is authoritative for what SHOULD
+      be billed; the partner export is the check for what they THINK
+      they owe. Disagreement is resolved by contract rate-card, not by
+      majority vote.
+    reconciliation_key: [requisition_id, candidate_id]
+    tolerance:
+      type: "percentage_band"
+      allowed_variance: "1% of fee_amount"
+    refresh_cadence: "daily batch (tied to finance export cadence)"
+    owner: "Data Analytics"
+
+# ---------------------------------------------------------------------
+# Discrepancy taxonomy used by the reconciliation engine (src/reconciliation.py)
+# ---------------------------------------------------------------------
+discrepancy_types:
+  - code: MISSING_IN_PARTNER
+    meaning: "Exists in PlaceMux, no matching record from partner."
+    likely_cause: "Webhook delivery failure or partner-side ingestion lag."
+  - code: MISSING_IN_PLACEMUX
+    meaning: "Exists in partner export, no matching PlaceMux record."
+    likely_cause: "Partner manually created a candidate outside PlaceMux flow, or PlaceMux ingestion dropped the event."
+  - code: STATUS_MISMATCH
+    meaning: "Both sides have the record but status/stage disagrees."
+    likely_cause: "Sync lag (not yet an incident) or a stuck webhook retry."
+  - code: AMOUNT_MISMATCH
+    meaning: "Fee amount differs beyond tolerance."
+    likely_cause: "Partner using a stale rate card, or a manual discount not reflected in PlaceMux."
+  - code: DUPLICATE
+    meaning: "More than one record on one side for the same reconciliation key."
+    likely_cause: "Retry without idempotency key on webhook delivery."
+  - code: OK
+    meaning: "Matched within tolerance."
+    likely_cause: null
+
+# ---------------------------------------------------------------------
+# Hand-off note to Backend (per task brief: "make sure the next person
+# can pick it up without you")
+# ---------------------------------------------------------------------
+handoff_notes: >
+  Backend should expose /v1/reconciliation/{requisition_id} returning the
+  discrepancy_type per candidate so partners can self-serve "why don't our
+  numbers match" instead of filing a support ticket. The reconciliation
+  logic in src/reconciliation.py is the reference implementation — port
+  the matching keys and tolerance thresholds exactly, they are contractual,
+  not just analytical choices.
